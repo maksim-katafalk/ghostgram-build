@@ -1,6 +1,12 @@
 name: Ghostgram IPA
 on:
   workflow_dispatch:
+    inputs:
+      host:
+        description: Standard macOS host
+        type: choice
+        default: macos-26-intel
+        options: [macos-26-intel, macos-26]
   push:
     branches: [main]
     paths: ['.github/workflows/ghostgram.yml']
@@ -8,8 +14,8 @@ permissions:
   contents: read
 jobs:
   ipa:
-    runs-on: macos-26
-    timeout-minutes: 180
+    runs-on: ${{ inputs.host == 'macos-26' && 'macos-26' || 'macos-26-intel' }}
+    timeout-minutes: 350
     steps:
       - name: Select Xcode
         run: |
@@ -18,12 +24,28 @@ jobs:
           fi
           xcodebuild -version
           df -h .
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           repository: ichmagmaus111/ghostgram
           ref: 3d21282cdfde03d8f0abf18cb98a35954b87b256
-          submodules: recursive
           persist-credentials: false
+      - name: Fetch pinned submodules
+        run: |
+          git submodule sync --recursive
+          git submodule update --init --recursive --depth 1 --jobs 4 || git submodule update --init --recursive --jobs 2
+          df -h .
+      - name: Install verified Bazel for the build host
+        run: |
+          case "$(uname -m)" in
+            x86_64) sha=14c9bcb01303b38192e0e2895051c1bcf19bf89d7e416f5aeeeb48b6b624cfbf ;;
+            arm64) sha=dd466352a3e4d3581b8898740ee1ff208866ccbe25f8d367c5dcb950219587e6 ;;
+            *) exit 1 ;;
+          esac
+          cd "$RUNNER_TEMP"
+          curl --retry 4 -fsSL "https://releases.bazel.build/9.2.0/release/bazel-9.2.0-darwin-$(uname -m)" -o bazel
+          echo "$sha  bazel" | shasum -a 256 -c -
+          chmod +x bazel
+          ./bazel --version
       - name: Configure test signing
         run: |
           cp build-system/appstore-configuration.json build-system/ghostgram-configuration.json
@@ -32,17 +54,25 @@ jobs:
           python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
       - name: Compile device IPA
         run: |
-          python3 -u build-system/Make/Make.py --overrideXcodeVersion \
-            --cacheDir "$HOME/telegram-bazel-cache" build \
+          set -o pipefail
+          python3 -u build-system/Make/Make.py --overrideXcodeVersion --bazel "$RUNNER_TEMP/bazel" build \
             --configurationPath build-system/ghostgram-configuration.json \
             --codesigningInformationPath build-system/fake-codesigning \
-            --buildNumber "$GITHUB_RUN_NUMBER" --configuration release_arm64
+            --buildNumber "$GITHUB_RUN_NUMBER" --configuration release_arm64 2>&1 | tee "$RUNNER_TEMP/compile.log" || {
+              df -h .
+              grep -m 4 -Ei '^ERROR:|: error:|^fatal:|^Exception:|^FileNotFoundError:' "$RUNNER_TEMP/compile.log" | cut -c1-400 | sed 's/^/::error::/' || true
+              exit 1
+            }
+      - name: Verify iPhone package
+        run: |
           cp bazel-bin/Telegram/Telegram.ipa Ghostgram.ipa
           unzip -tq Ghostgram.ipa
           unzip -Z1 Ghostgram.ipa | grep -E '^Payload/[^/]+\.app/Info.plist$'
-      - uses: actions/upload-artifact@v4
+          shasum -a 256 Ghostgram.ipa
+      - uses: actions/upload-artifact@v6
         with:
           name: Ghostgram
           path: Ghostgram.ipa
+          compression-level: 0
           retention-days: 3
           if-no-files-found: error
