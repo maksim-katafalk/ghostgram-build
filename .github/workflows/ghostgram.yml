@@ -92,15 +92,48 @@ jobs:
           chmod +x build-system/GGXcodeConfig.sh
           GG_PATCHES_ONLY=1 bash build-system/GGBuild.sh
           python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
+          echo 'build --action_env=HOME' >> build-system/GGXcode.bazelrc
+          # Issue short-lived CI fixtures with the project's public self-signed test identity.
+          # Keep the original profiles untouched and verify both sets against that certificate.
+          OPENSSL="$(brew --prefix openssl@3)/bin/openssl" python3 - <<'PY'
+          import datetime as dt, os, plistlib, subprocess, uuid
+          from pathlib import Path
+          source = Path('build-system/fake-codesigning')
+          target = Path(os.environ['RUNNER_TEMP']) / 'ci-signing'
+          (target / 'profiles').mkdir(parents=True)
+          der = source / 'certs/Public.cer'
+          pem = target / 'test.pem'
+          ssl = os.environ['OPENSSL']
+          subprocess.check_call([ssl, 'x509', '-inform', 'DER', '-in', der, '-out', pem])
+          subprocess.check_call([ssl, 'x509', '-in', pem, '-checkend', '172800', '-noout'])
+          def verified(path):
+              return plistlib.loads(subprocess.check_output([
+                  ssl, 'cms', '-verify', '-inform', 'DER', '-in', path,
+                  '-nointern', '-certfile', pem, '-CAfile', pem]))
+          now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None, microsecond=0)
+          for fixture in sorted((source / 'profiles').glob('*.mobileprovision')):
+              profile = verified(fixture)
+              if profile['DeveloperCertificates'] != [der.read_bytes()]:
+                  raise ValueError(f'Unexpected test identity in {fixture}')
+              profile.update(Name='Ghostgram CI TEST ONLY ' + fixture.stem, UUID=str(uuid.uuid4()).upper(),
+                             CreationDate=now, ExpirationDate=now + dt.timedelta(days=2), TimeToLive=2)
+              output = target / 'profiles' / fixture.name
+              subprocess.run([ssl, 'cms', '-sign', '-binary', '-nodetach', '-md', 'sha256',
+                              '-signer', pem, '-inkey', source / 'certs/SelfSigned.p12', '-keyform', 'P12',
+                              '-passin', 'pass:', '-provider', 'default', '-provider', 'legacy',
+                              '-outform', 'DER', '-out', output], input=plistlib.dumps(profile), check=True)
+              if verified(output) != profile:
+                  raise ValueError(f'Invalid CI profile for {fixture}')
+          PY
       - name: Compile device IPA
         run: |
           set -o pipefail
           python3 -u build-system/Make/Make.py --overrideXcodeVersion --bazel "$RUNNER_TEMP/bazel" build \
             --configurationPath build-system/ghostgram-configuration.json \
-            --codesigningInformationPath build-system/fake-codesigning \
+            --codesigningInformationPath "$RUNNER_TEMP/ci-signing" \
             --buildNumber "$GITHUB_RUN_NUMBER" --configuration release_arm64 2>&1 | tee "$RUNNER_TEMP/compile.log" || {
               df -h .
-              grep -m 4 -Ei '^ERROR:|: error:|^fatal:|^Exception:|^FileNotFoundError:' "$RUNNER_TEMP/compile.log" | cut -c1-400 | sed 's/^/::error::/' || true
+              grep -E '^ERROR:|: error:|^fatal:|^Exception:|^FileNotFoundError:' "$RUNNER_TEMP/compile.log" | tail -n 8 | cut -c1-400 | sed 's/^/::error::/' || true
               exit 1
             }
       - name: Verify iPhone package
