@@ -1,0 +1,48 @@
+name: Ghostgram IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/ghostgram.yml']
+permissions:
+  contents: read
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 180
+    steps:
+      - name: Select Xcode
+        run: |
+          if [ -d /Applications/Xcode_27.1.app ]; then
+            sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
+          fi
+          xcodebuild -version
+          df -h .
+      - uses: actions/checkout@v4
+        with:
+          repository: ichmagmaus111/ghostgram
+          ref: 3d21282cdfde03d8f0abf18cb98a35954b87b256
+          submodules: recursive
+          persist-credentials: false
+      - name: Configure test signing
+        run: |
+          cp build-system/appstore-configuration.json build-system/ghostgram-configuration.json
+          chmod +x build-system/GGXcodeConfig.sh
+          GG_PATCHES_ONLY=1 bash build-system/GGBuild.sh
+          python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
+      - name: Compile device IPA
+        run: |
+          python3 -u build-system/Make/Make.py --overrideXcodeVersion \
+            --cacheDir "$HOME/telegram-bazel-cache" build \
+            --configurationPath build-system/ghostgram-configuration.json \
+            --codesigningInformationPath build-system/fake-codesigning \
+            --buildNumber "$GITHUB_RUN_NUMBER" --configuration release_arm64
+          cp bazel-bin/Telegram/Telegram.ipa Ghostgram.ipa
+          unzip -tq Ghostgram.ipa
+          unzip -Z1 Ghostgram.ipa | grep -E '^Payload/[^/]+\.app/Info.plist$'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ghostgram
+          path: Ghostgram.ipa
+          retention-days: 3
+          if-no-files-found: error
