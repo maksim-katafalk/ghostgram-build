@@ -46,6 +46,46 @@ jobs:
           echo "$sha  bazel" | shasum -a 256 -c -
           chmod +x bazel
           ./bazel --version
+      - name: Match host tools and installed SDK
+        run: |
+          if [ "$(uname -m)" = x86_64 ]; then
+            # Same Lean and WASI SDK releases, with their upstream Intel checksums.
+            sed -i '' \
+              -e 's/lean-4.34.1-darwin_aarch64/lean-4.34.1-darwin/g' \
+              -e 's/65f22a4f047738ec742667b3247e836a86ebf06eabc12655c3dee00637e37866/c2fee70250444e46c1106a27bddfef948d1e563eef431eaac05bb946b2f73d3a/' \
+              -e 's/wasi-sdk-33.0-arm64-macos/wasi-sdk-33.0-x86_64-macos/g' \
+              -e 's/85c997a2665ead91673b5bb88b7d0df3fc8900df3bfa244f720d478187bbdc78/18f3f201ba9734e6a4455b0b6410690395a55e9ffa9f6f5066f66083a94b93b3/' MODULE.bazel
+          fi
+          if [ "$(xcrun --sdk iphoneos --show-sdk-version | cut -d. -f1)" = 26 ]; then
+            # Use existing fallback paths for layout and screen sharing on SDK 26.
+            sed -i '' 's/\["-Wl,-weak_framework,ScreenCaptureKit"\]/[]/' submodules/TelegramCallsUI/BUILD
+            python3 - <<'PY'
+          from pathlib import Path
+          for file in ('ReservedArea.swift', 'WindowContent.swift'):
+              display = Path('submodules/Display/Source') / file
+              src = display.read_text()
+              start = src.rindex('#if targetEnvironment(macCatalyst)', 0, src.index('// Catalyst: UIView.reservedRegions'))
+              end = src.index('#endif', start)
+              fallback = src[src.index('\n', start)+1:src.index('#else', start)].strip()
+              display.write_text(src[:start] + fallback + src[end + len('#endif'):])
+          # CoreTelephony 27 is only used for the optional debug menu test.
+          p = Path('submodules/DebugSettingsUI/Sources/SimPlanStatusCheck.swift')
+          src = p.read_text()
+          i = src.index('@available(iOS 27.0, *)')
+          j = src.index('private func presentSimPlanStatusResult')
+          src = src[:i] + '''@MainActor
+          private func runSimPlanStatusCheck(phoneNumber: String) async -> SimPlanStatusCheckReport {
+              return SimPlanStatusCheckReport(verdict: "SIM diagnostic unavailable in this SDK build.", details: [])
+          }
+
+          ''' + src[j:]
+          p.write_text(src)
+          PY
+          fi
+          git diff --stat
+          if ! xcrun --sdk iphoneos metal --version >/dev/null 2>&1 && ! xcrun --sdk iphoneos metal -v >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
       - name: Configure test signing
         run: |
           cp build-system/appstore-configuration.json build-system/ghostgram-configuration.json
