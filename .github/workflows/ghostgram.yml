@@ -200,7 +200,44 @@ jobs:
           xcrun swiftc -frontend -parse Ghostgram/GGCore/Sources/Settings/GGMigrations.swift submodules/TelegramUI/Sources/AppDelegate.swift submodules/PasscodeCore/Sources/Passcode.swift submodules/WalletContext/Sources/{WalletSecurity,WalletStorage}.swift
       - name: Configure test signing
         run: |
-          cp build-system/appstore-configuration.json build-system/ghostgram-configuration.json
+          # Re-signed builds cannot assume access to the original iCloud container.
+          # The upstream flag keeps regular MTProto and DNS recovery enabled.
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          config = json.loads(Path('build-system/appstore-configuration.json').read_text())
+          config['enable_icloud'] = False
+          Path('build-system/ghostgram-configuration.json').write_text(json.dumps(config, indent=2) + '\n')
+
+          def edit(path, old, new, count=1):
+              src = path.read_text()
+              if src.count(old) != count:
+                  raise ValueError(f'Unexpected source in {path}: {old[:64]}')
+              path.write_text(src.replace(old, new))
+
+          # Authorization also accesses iCloud KVS independently of the CloudKit flag.
+          # Keep the AccountManager token store and auth protocol unchanged.
+          auth = Path('submodules/TelegramCore/Sources/Authorization.swift')
+          if not config['enable_icloud']:
+              anchor = 'func storeFutureLoginToken('
+              edit(auth, anchor, 'private var ggCloudLoginStore: NSUbiquitousKeyValueStore? { nil }\n\n' + anchor)
+              edit(auth, 'NSUbiquitousKeyValueStore.default.', 'ggCloudLoginStore?.', 4)
+
+          # A signer can change the bundle ID without rewriting the task allowlist.
+          # Only submit tasks that iOS actually registered.
+          ui = Path('submodules/TelegramUI/Sources')
+          app = ui / 'AppDelegate.swift'
+          wake = ui / 'SharedWakeupManager.swift'
+          cleanup = 'BGTaskScheduler.shared.register(forTaskWithIdentifier: cleanupTaskId,'
+          edit(app, cleanup, 'let cleanupRegistered = ' + cleanup)
+          pending = 'BGTaskScheduler.shared.getPendingTaskRequests(completionHandler: { tasks in'
+          edit(app, pending, pending + '\n                guard cleanupRegistered else { return }')
+          upload = 'BGTaskScheduler.shared.register(forTaskWithIdentifier: uploadTaskId,'
+          edit(wake, upload, 'let uploadRegistered = ' + upload, 2)
+          request = 'let request = BGContinuedProcessingTaskRequest('
+          edit(wake, request, 'guard uploadRegistered else { return }\n        ' + request, 2)
+          PY
+          xcrun swiftc -frontend -parse submodules/TelegramCore/Sources/Authorization.swift submodules/TelegramUI/Sources/{AppDelegate,SharedWakeupManager}.swift
           chmod +x build-system/GGXcodeConfig.sh
           GG_PATCHES_ONLY=1 bash build-system/GGBuild.sh
           python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
