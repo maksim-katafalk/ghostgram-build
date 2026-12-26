@@ -86,6 +86,118 @@ jobs:
           if ! xcrun --sdk iphoneos metal --version >/dev/null 2>&1 && ! xcrun --sdk iphoneos metal -v >/dev/null 2>&1; then
             xcodebuild -downloadComponent MetalToolchain
           fi
+      - name: Support a private container when iOS has no matching App Group
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          def replace(path, old, new):
+              src = path.read_text()
+              if src.count(old) != 1:
+                  raise ValueError(f'Unexpected source in {path}: {old[:64]}')
+              path.write_text(src.replace(old, new))
+
+          app = Path('submodules/TelegramUI/Sources/AppDelegate.swift')
+          core = Path('submodules/PasscodeCore/Sources/Passcode.swift')
+          wallet = Path('submodules/WalletContext/Sources')
+          # Never give performAppGroupUpgrades the parent Application Support directory.
+          storage = '''private func ggLaunchRoot(shared: URL?, support: () throws -> URL) throws -> URL {
+              if let shared = shared { return shared }
+              var root = try support().appendingPathComponent("GhostgramLocalStorage", isDirectory: true)
+              let data = root.appendingPathComponent("telegram-data", isDirectory: true)
+              let fm = FileManager.default
+              try fm.createDirectory(at: data, withIntermediateDirectories: true)
+              var flags = URLResourceValues()
+              flags.isExcludedFromBackup = true
+              try root.setResourceValues(flags)
+              return root
+          }
+          '''
+          marker = 'private let handleVoipNotifications = false'
+          replace(app, marker, storage + '\n' + marker)
+          lookup = 'let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)'
+          replace(app, '        ' + lookup + '\n', '')
+          anchor = 'try! PasscodeEnvironment.shared.configure('
+          replace(app, anchor, lookup + '\n        ' + anchor)
+          replace(app, 'biometricKeychainService: walletBiometricKeychainService)',
+                  'biometricKeychainService: walletBiometricKeychainService, keychainScope: maybeAppGroupUrl == nil ? baseAppBundleId : nil)')
+          replace(app, '''guard let appGroupUrl = maybeAppGroupUrl else {
+                      self.mainWindow?.presentNative(UIAlertController(title: nil, message: "Error 2", preferredStyle: .alert))''',
+                  '''let appGroupUrl: URL
+                  do {
+                      appGroupUrl = try ggLaunchRoot(shared: maybeAppGroupUrl) {
+                          try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+                      }
+                  } catch {
+                      let message = UILabel()
+                      message.numberOfLines = 0
+                      message.textAlignment = .center
+                      message.backgroundColor = .black
+                      message.textColor = .white
+                      message.text = "Ghostgram: невозможно открыть локальное хранилище. Проверьте свободное место и доступ к данным."
+                      let screen = UIViewController()
+                      screen.view = message
+                      self.window?.rootViewController = screen''')
+          replace(app, 'configuration.sharedContainerIdentifier = appGroupName',
+                  '''if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName) != nil {
+                      configuration.sharedContainerIdentifier = appGroupName
+                  }''')
+
+          legacy = Path('Ghostgram/GGCore/Sources/Settings/GGMigrations.swift')
+          marker = '        if let groupIdentifier = groupIdentifier, let group = UserDefaults(suiteName: groupIdentifier) {'
+          replace(legacy, marker, '''        #if os(iOS)
+                  if let id = groupIdentifier, FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: id) == nil {
+                      return GGLegacyDefaults(stores: stores)
+                  }
+                  #endif
+          ''' + marker)
+
+          # Only the main app opts in. Use the existing validated private Keychain group.
+          # Scope local services so first-install cleanup cannot affect the shared installation.
+          marker = '    public func sharedAccessGroup() throws -> String {'
+          replace(core, marker, '''    public func ggScopedService(_ name: String) -> String {
+                  guard let scope = self.keychainScope else { return name }
+                  return "org.ghostgram.local." + scope + "/" + name
+              }
+
+          ''' + marker + '''
+                  #if os(iOS)
+                  if self.isMainApp && self.keychainScope != nil {
+                      return try self.privateAccessGroup()
+                  }
+                  #endif''')
+          def scope(file, value, env):
+              old = '        #else\n        return ' + value + '\n        #endif'
+              replace(file, old, old.replace('return ' + value, 'return ' + env + '.ggScopedService(' + value + ')'))
+          scope(core, 'service', 'self.environment')
+          scope(wallet / 'WalletStorage.swift', 'service', 'PasscodeEnvironment.shared')
+          scope(wallet / 'WalletSecurity.swift', 'self.unscopedServicePrefix', 'environment')
+
+          # Exercise the same Foundation helper with fresh and existing data on the build host.
+          test = '''let fm = FileManager.default
+          let parent = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+          try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+          defer { try? fm.removeItem(at: parent) }
+          let shared = try ggLaunchRoot(shared: parent) { fatalError("unexpected fallback") }
+          precondition(shared == parent)
+          let sibling = parent.appendingPathComponent("sibling")
+          try Data([7]).write(to: sibling)
+          let local = try ggLaunchRoot(shared: nil) { parent }
+          precondition(local.deletingLastPathComponent().path == parent.path)
+          let probe = local.appendingPathComponent("telegram-data/probe")
+          try Data([42]).write(to: probe)
+          let again = try ggLaunchRoot(shared: nil) { parent }
+          let contents = try Data(contentsOf: again.appendingPathComponent("telegram-data/probe"))
+          precondition(again == local && contents == Data([42]))
+          let unchanged = try Data(contentsOf: sibling)
+          precondition(unchanged == Data([7]))
+          print("Shared and private storage paths OK")
+          '''
+          (Path(os.environ['RUNNER_TEMP']) / 'CheckStorage.swift').write_text('import Foundation\n' + storage + test)
+          PY
+          xcrun swift "$RUNNER_TEMP/CheckStorage.swift"
+          xcrun swiftc -frontend -parse Ghostgram/GGCore/Sources/Settings/GGMigrations.swift submodules/TelegramUI/Sources/AppDelegate.swift submodules/PasscodeCore/Sources/Passcode.swift submodules/WalletContext/Sources/{WalletSecurity,WalletStorage}.swift
       - name: Configure test signing
         run: |
           cp build-system/appstore-configuration.json build-system/ghostgram-configuration.json
