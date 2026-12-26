@@ -93,6 +93,13 @@ jobs:
           GG_PATCHES_ONLY=1 bash build-system/GGBuild.sh
           python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
           echo 'build --action_env=HOME' >> build-system/GGXcode.bazelrc
+          # Swift 6.3.3 crashes in SIL CopyPropagation with -Osize on these two targets.
+          if [[ "$(xcrun swiftc --version 2>&1)" == *"Swift version 6.3.3 "* ]]; then
+            cat >> build-system/GGXcode.bazelrc <<'RC'
+          build --@build_bazel_rules_swift//swift:per_module_swiftcopt=@@//Ghostgram/GGSettingsUI:GGSettingsUI=-Onone
+          build --@build_bazel_rules_swift//swift:per_module_swiftcopt=@@//submodules/TelegramUI/Components/ShareScreen:ShareScreen=-Onone
+          RC
+          fi
           # Issue short-lived CI fixtures with the project's public self-signed test identity.
           # Keep the original profiles untouched and verify both sets against that certificate.
           OPENSSL="$(brew --prefix openssl@3)/bin/openssl" python3 - <<'PY'
