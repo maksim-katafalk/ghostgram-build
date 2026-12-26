@@ -14,8 +14,8 @@ permissions:
   contents: read
 jobs:
   ipa:
-    runs-on: ${{ inputs.host == 'macos-26' && 'macos-26' || 'macos-26-intel' }}
-    timeout-minutes: 350
+    runs-on: ${{ inputs.host == 'macos-26-intel' && 'macos-26-intel' || 'macos-26' }}
+    timeout-minutes: 360
     steps:
       - name: Select Xcode
         run: |
